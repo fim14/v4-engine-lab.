@@ -136,20 +136,27 @@ def live_drive(ns, ts, grid):
     s = st.session_state
     s.setdefault("n", 900.0); s.setdefault("hist", [])
     run = st.toggle("Run engine")
-    thr = st.slider("Live throttle (%)", 5, 100, 15)
+    thr = st.slider("Live throttle (%)", 5, 100, 35)
     load = st.slider("Dyno load (N·m)", 0, 300, 20)
     limit = st.slider("Rev limit (rpm)", 3000, 6500, 6000, 100)
-    tq = 0.0
+    friction = lambda n: 10 + 0.004 * n          # simple friction torque, N·m
+
+    def torque(n):                               # bilinear lookup in the map; fuel cut above the rev limit
+        if n >= limit:
+            return 0.0
+        return float(np.interp(thr, ts, [np.interp(n, ns, row) for row in grid]))
+
     if run:
         for _ in range(10):                      # 0.05 s sub-steps
-            tq = float(np.interp(thr, ts, [np.interp(s.n, ns, row) for row in grid]))
-            if s.n >= limit:
-                tq = 0.0
-            net = tq - load - (10 + 0.004 * s.n)  # simple friction torque
+            net = torque(s.n) - load - friction(s.n)
             s.n = float(np.clip(s.n + net / 0.25 * 0.05 * 30 / math.pi, 800, 6500))
         s.hist = (s.hist + [s.n])[-120:]
+    tq = torque(s.n)                             # torque at the speed shown, even when stopped
     a, b, c = st.columns(3)
     a.metric("Engine speed", f"{s.n:.0f} rpm"); b.metric("Indicated torque", f"{tq:.0f} N·m")
     c.metric("Power", f"{tq*s.n*math.pi/30000:.1f} kW")
+    if run and s.n <= 801 and tq < load + friction(s.n):
+        st.info(f"Stuck at idle: the engine makes {tq:.0f} N·m, but load plus friction need "
+                f"{load + friction(s.n):.0f} N·m. Raise the throttle or lower the dyno load.")
     if s.hist:
         st.line_chart({"rpm, last 60 s": s.hist})

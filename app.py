@@ -23,7 +23,7 @@ ANIM_HTML = r"""
 *{box-sizing:border-box}
 html,body{margin:0;height:100%;overflow:hidden;background:#0b0c0f;color:#e8ecf1;font:12px 'Segoe UI',system-ui,sans-serif}
 .card{background:#12151a;border:1px solid #232a33;border-radius:12px;overflow:hidden}
-#eng{display:block;width:100%;height:285px;background:radial-gradient(ellipse at 50% 0%,#17202b 0%,#0e1115 75%)}
+#eng{display:block;width:100%;height:360px;background:radial-gradient(ellipse at 50% 0%,#17202b 0%,#0e1115 75%)}
 .bar{display:flex;align-items:center;gap:8px;margin:8px 0;flex-wrap:wrap}
 button{background:#1a2029;color:#e8ecf1;border:1px solid #2b3643;border-radius:999px;padding:5px 16px;cursor:pointer;font-size:12px}
 button:hover{border-color:#ff6b3d}
@@ -49,7 +49,7 @@ const cols=["#4cc9ff","#ffb347","#5be37d","#ff5d73"], STR=["Intake","Compression
 const chips=document.getElementById("chips");
 chips.innerHTML=[0,1,2,3].map(i=>`<span class="chip"><i style="background:${cols[i]}"></i>Cyl ${i+1} <b id="s${i}"></b></span>`).join(" ");
 const tc=T=>{const t=Math.min(Math.max((T-300)/2200,0),1);return `rgb(${50+205*t|0},${90+60*t-100*t*t|0},${230*(1-t)+25|0})`};
-const S=36, OX=30, X=x=>OX+x*S, Y=y=>285-(y+0.4)*S;
+let X=x=>x, Y=y=>y;
 const add=(c,u,s)=>[c[0]+u[0]*s,c[1]+u[1]*s];
 function path(c,P){c.beginPath();P.forEach((p,i)=>i?c.lineTo(X(p[0]),Y(p[1])):c.moveTo(X(p[0]),Y(p[1])));c.closePath()}
 function poly(c,P,fill,glow){c.save();if(glow){c.shadowColor=glow;c.shadowBlur=22}path(c,P);c.fillStyle=fill;c.fill();c.restore()}
@@ -60,35 +60,61 @@ function fit(id){const cv=document.getElementById(id),r=cv.getBoundingClientRect
   const w=Math.max(Math.round(r.width*d),10),h=Math.max(Math.round(r.height*d),10);
   if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h}
   const c=cv.getContext("2d");c.setTransform(d,0,0,d,0,0);c.clearRect(0,0,r.width,r.height);return [c,r.width,r.height]}
+const LW=112, TOPB=62, BOTB=40, BW=1.55;      // label width (px), top label band, bottom label band, block half-width (units)
+function block(c,P,fill,stroke,lw){path(c,P);c.fillStyle=fill;c.fill();c.strokeStyle=stroke;c.lineWidth=lw||1;c.stroke()}
 function drawEngine(){
-  const [c,w,h]=fit("eng"),idx=mod(Math.floor(alpha),720),sc=h/285;
-  c.translate(Math.max((w-1100*sc)/2,0),0);c.scale(sc,sc);
+  const [c,w,h]=fit("eng"), idx=mod(Math.floor(alpha),720);
+  // ---- layout from the geometry: nothing is clipped and nothing overlaps
+  const bb=Math.abs(D.beta[0])*K, sb=Math.sin(bb), cb=Math.cos(bb);
+  const s0=ld-rd-0.15, s1=shead+0.4;
+  const xr=sb*s1+BW*cb, ytop=cb*s1+sb*BW, ah=sb*shead;      // block half-width, block top, head-axis offset
+  const Sh=(h-TOPB-BOTB)/(ytop+rd);
+  let S=Sh, dx=0, ext=0;
+  for(let k=0;k<8;k++){
+    dx=Math.max(2*xr+0.8, 2*ah+LW/S+0.3);                   // pin spacing: blocks clear, head labels clear
+    ext=Math.max(xr, ah+LW/(2*S))+0.25;
+    S=Math.min(Sh,w/(dx+2*ext));
+  }
+  const kk=S/36, oy=Math.max((h-TOPB-BOTB-(ytop+rd)*S)/2,0), ox=(w-(dx+2*ext)*S)/2+ext*S;
+  X=x=>ox+x*S; Y=y=>h-BOTB-oy-(y+rd)*S;
+  const geo=i=>{const b=D.beta[i]*K;return {C:[(i%2)*dx,0],u:[Math.sin(b),Math.cos(b)],n:[Math.cos(b),-Math.sin(b)]}};
+  // ---- pass 1: engine block and head for every cylinder, so no block ever covers a neighbour's piston
+  for(let i=0;i<4;i++){const {C,u,n}=geo(i);
+    block(c,quad(C,u,n,s0,shead,BW),"#141a21",cols[i]+"66",1.5);
+    block(c,quad(C,u,n,shead,s1,BW),"#26303c","#3d4b5c",1.2);
+  }
+  // ---- pass 2: gas, piston, rod, valves, spark plug, crank
   [[0,2],[1,3]].forEach((ids,pn)=>{
-    const C=[6.2+12.6*pn,1.8], th0=mod(alpha-D.offs[ids[0]],720), psi=mod(th0+D.beta[ids[0]],360)*K;
+    const C=[pn*dx,0], th0=mod(alpha-D.offs[ids[0]],720), psi=mod(th0+D.beta[ids[0]],360)*K;
     const pin=[C[0]+rd*Math.sin(psi),C[1]+rd*Math.cos(psi)];
     ids.forEach(i=>{
-      const b=D.beta[i]*K,u=[Math.sin(b),Math.cos(b)],n=[Math.cos(b),-Math.sin(b)];
+      const {u,n}=geo(i);
       const phi=mod(alpha-D.offs[i],720)*K,d=rd*Math.cos(phi)+Math.sqrt(ld*ld-(rd*Math.sin(phi))**2),top=d+0.45;
       const burning=D.xb[i][idx]>0&&D.xb[i][idx]<1;
       poly(c,quad(C,u,n,top,shead,1.3),tc(D.T[i][idx]),burning?"#ff9a3c":null);
+      [-1,1].forEach(sg=>line(c,add(add(C,u,s0+0.15),n,sg*1.3),add(add(C,u,shead),n,sg*1.3),cols[i],2.5*kk));   // bore walls, in the cylinder's colour
       metal(c,quad(C,u,n,d,top,1.3),"#3b4654","#cfd8e3");
-      line(c,add(C,u,d),pin,"#05080b",8);line(c,add(C,u,d),pin,"#aab8c8",4);
-      [-1,1].forEach(sg=>line(c,add(add(C,u,ld-rd),n,sg*1.3),add(add(C,u,shead),n,sg*1.3),"#6b8199",4,"#2a7fbf"));
-      line(c,add(add(C,u,shead),n,-1.3),add(add(C,u,shead),n,1.3),"#8aa0b6",7);
+      line(c,add(C,u,d),pin,"#05080b",8*kk);line(c,add(C,u,d),pin,"#aab8c8",4*kk);
       [[-1,D.Li[i][idx],"#37e07a","#16372a"],[1,D.Le[i][idx],"#ff5d73","#3a1a22"]].forEach(([sg,lf,on,off])=>{
-        const s0=shead-0.1-lf*0.35;poly(c,quad(add(C,n,sg*0.65),u,n,s0,s0+0.2,0.3),lf>1e-3?on:off,lf>1e-3?on:null)});
-      if(burning){const p=add(C,u,shead-0.45),g=c.createRadialGradient(X(p[0]),Y(p[1]),1,X(p[0]),Y(p[1]),22);
+        const q0=shead-0.1-lf*0.35;poly(c,quad(add(C,n,sg*0.65),u,n,q0,q0+0.2,0.3),lf>1e-3?on:off,lf>1e-3?on:null)});
+      poly(c,quad(C,u,n,shead,s1+0.15,0.12),"#aeb9c6");                                                      // spark plug
+      if(burning){const p=add(C,u,shead-0.45),r=22*kk,g=c.createRadialGradient(X(p[0]),Y(p[1]),1,X(p[0]),Y(p[1]),r);
         g.addColorStop(0,"#ffffff");g.addColorStop(.35,"#ffe066");g.addColorStop(1,"rgba(255,140,40,0)");
-        c.fillStyle=g;c.beginPath();c.arc(X(p[0]),Y(p[1]),22,0,7);c.fill()}
-      const left=D.beta[i]<0,lx=left?C[0]-5.6:C[0]+5.6;c.textAlign=left?"left":"right";
-      c.fillStyle=cols[i];c.font="bold 13px 'Segoe UI',sans-serif";c.fillText("CYL "+(i+1),X(lx),Y(7.3));
-      c.fillStyle="#9fb3c8";c.font="11px 'Segoe UI',sans-serif";
-      c.fillText(`${D.m[i][idx].toFixed(2)} g | ${D.P[i][idx].toFixed(0)} kPa | ${D.T[i][idx]} K`,X(lx),Y(6.8));
+        c.fillStyle=g;c.beginPath();c.arc(X(p[0]),Y(p[1]),r,0,7);c.fill()}
     });
-    line(c,C,pin,"#ff5a36",10,"#ff5a36");c.beginPath();c.arc(X(C[0]),Y(C[1]),10,0,7);c.fillStyle="#cfd8e3";c.fill();c.strokeStyle="#05080b";c.lineWidth=2;c.stroke();
-    c.beginPath();c.arc(X(pin[0]),Y(pin[1]),7,0,7);c.fillStyle="#ff5a36";c.fill();
-    c.fillStyle="#7f8b99";c.font="bold 11px 'Segoe UI',sans-serif";c.textAlign="center";c.fillText(`CRANK PIN ${pn+1}  (cyl ${ids[0]+1} & ${ids[1]+1})`,X(C[0]),Y(0.05));
+    line(c,C,pin,"#ff5a36",10*kk,"#ff5a36");c.beginPath();c.arc(X(C[0]),Y(C[1]),10*kk,0,7);c.fillStyle="#cfd8e3";c.fill();c.strokeStyle="#05080b";c.lineWidth=2;c.stroke();
+    c.beginPath();c.arc(X(pin[0]),Y(pin[1]),7*kk,0,7);c.fillStyle="#ff5a36";c.fill();
+    c.fillStyle="#7f8b99";c.font="bold 11px 'Segoe UI',sans-serif";c.textAlign="center";c.fillText(`CRANK PIN ${pn+1}  (cyl ${ids[0]+1} & ${ids[1]+1})`,X(C[0]),h-12);
   });
+  // ---- pass 3: labels in a clear band above the engine, joined to their cylinder by a dotted leader
+  const yb=Y(ytop)-9;
+  for(let i=0;i<4;i++){const {C,u}=geo(i), hp=add(C,u,s1), x=X(hp[0]);
+    c.save();c.globalAlpha=.85;c.setLineDash([2,3]);c.beginPath();c.moveTo(x,yb+5);c.lineTo(x,Y(hp[1])-2);c.strokeStyle=cols[i];c.lineWidth=1;c.stroke();c.restore();
+    c.textAlign="center";
+    c.fillStyle=cols[i];c.font="bold 13px 'Segoe UI',sans-serif";c.fillText("CYL "+(i+1),x,yb-30);
+    c.fillStyle="#c3d0de";c.font="11px 'Segoe UI',sans-serif";c.fillText(`${D.P[i][idx].toFixed(0)} kPa · ${D.T[i][idx]} K`,x,yb-15);
+    c.fillStyle="#8a98a8";c.fillText(`${D.m[i][idx].toFixed(2)} g`,x,yb);
+  }
 }
 function plot(id,title,series,xr,yr,cur,xl){
   const [c,w,h]=fit(id),L=42,B=22,T=24,pw=w-L-10,ph=h-B-T;
@@ -194,7 +220,7 @@ with tab_sim:
         st.warning("Knock likely. Retard the spark, lower the compression ratio or use higher-octane fuel.")
     payload = dict(R_["rec"], ideal=R_["ideal"], offs=lay["offs"], beta=lay["beta"], order=lay["order"],
                    cr=cr, rpm=rpm, speed=speed, ld=2 * design["rod"] / design["stroke"])
-    show_html(ANIM_HTML.replace("__DATA__", json.dumps(payload)), 560)
+    show_html(ANIM_HTML.replace("__DATA__", json.dumps(payload)), 640)
     st.caption("End view along the crankshaft. Gas colour = temperature; green valve = intake open, red = exhaust open; "
                "gold = combustion. The animation replays one steady-state 720° cycle computed by the open-system model.")
 
