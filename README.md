@@ -1,36 +1,26 @@
-# V4 Engine Lab: Open-System Piston-Cylinders (AME 310)
+# AME 310 Virtual Thermodynamics Lab: V4 Engine (Open-System Piston-Cylinders)
 
-Interactive Streamlit simulation of a V4 spark-ignition engine in which every cylinder is an **open-system piston-cylinder**:
-mass enters and leaves through the intake and exhaust valves while the piston moves and combustion adds energy.
+A Streamlit simulation of a four-cylinder V4 four-stroke engine in which each cylinder is an **open system**
+(mass enters and leaves through the valves). It solves the mass and energy balances at 1-degree crank steps and
+reports indicated power, torque, IMEP and efficiency, with a first-law energy balance for any cylinder.
 
-## What it shows
-- Gauges for engine speed, indicated power, torque and efficiency
-- Moving end view of both crank pins (pistons, rods, valves, gas temperature, spark flash)
-- Live plots: cylinder pressure, gas temperature, trapped mass, and the cylinder-1 P-V loop against the ideal closed Otto cycle
-- First-law energy balance for any cylinder (Qcomb, Qwall, inflow, outflow, boundary work, dU, residual)
-- Three engineering missions (power, efficiency, cylinder cut-out)
-
-## Run locally
-```
+## Run
+```bash
 pip install -r requirements.txt
 python -m streamlit run app.py
 ```
 
-## Governing equations (per cylinder)
-dm/dt = sum(mdot_in) - sum(mdot_out);  dU/dt = Qcomb - Qwall + sum(mdot_in h_in) - sum(mdot_out h) - P dV/dt;  P = mRT/V
-
-## Validation
-`python validation/run_validation.py` reproduces the mass and energy conservation checks, the isentropic-compression test, the
-time-step convergence study, and the six investigations used in the report.
-
 ## Files
 | File | Purpose |
 |---|---|
-| `app.py` | Thermodynamic model, V4 layout, Streamlit interface and animation |
-| `validation/run_validation.py` | Validation and investigations |
-| `.streamlit/config.toml` | Dark theme (optional) |
-| `docs/screenshots/` | Interface and mission screenshots |
+| `engine.py` | Physics only: V4 layout solver, valve/orifice flow, `Cylinder` open-system model, ideal Otto benchmark, `simulate()` |
+| `app.py` | Streamlit interface (dark UI, animated engine view, plots, energy balance, learn tab, missions) |
+| `studio.py` | Design studio, live control, component estimates (analytic, not FEA/CFD; knock index is uncalibrated) |
+| `.streamlit/config.toml` | Dark theme |
 
-## Deploy on Streamlit Community Cloud
-Push this folder to a public GitHub repository, go to share.streamlit.io, choose **New app**, select the repository and set the
-main file to `app.py`.
+## Model summary
+- Air, ideal gas, constant cv and cp. Mass: dm/dt = mdot_in - mdot_out. Energy: dU/dt = Qcomb - Qloss + sum(mdot*cp*T_up) - mdot_out*cp*T - P dV/dt.
+- Slider-crank kinematics, 720 degrees per cycle; firing order and intervals derived from the V angle.
+- Wiebe burn after spark; heat release uses an effective 0.7 x LHV; fixed wall heat-transfer coefficient.
+
+Indicated (not brake) values; a teaching model for trends, not a design tool.

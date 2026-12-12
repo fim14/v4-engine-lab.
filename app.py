@@ -1,326 +1,145 @@
 """
-AME 310 Virtual Thermodynamics Lab - Open-System Piston-Cylinder
-V4 four-stroke engine (adjustable V angle, 2 crank pins 180 deg apart): each cylinder is an OPEN system
-(mass enters/leaves through valves).
-
+AME 310 Virtual Thermodynamics Lab - V4 engine, open-system piston-cylinders.
 Run:  python -m streamlit run app.py
-
-Model (air, ideal gas, constant cv/cp):
-  Mass:    dm/dt = mdot_in - mdot_out                      (valve orifice flow, back-flow allowed)
-  Energy:  dU/dt = Qcomb - Qloss + sum(mdot_in*cp*T_up) - mdot_out*cp*T - P dV/dt,   U = m cv T
-  Piston:  crank-slider kinematics along each bank axis, 720 deg per cycle; firing order/intervals follow from V angle
-  Burn:    Wiebe function after spark; fuel mass = m_trapped/(1+AFR); effective heat = 0.7*LHV
+Physics lives in engine.py; this file is the user interface only.
 """
-import itertools
-import math
-import time
 import json
-import numpy as np
 import streamlit as st
 import streamlit.components.v1 as components
+from engine import simulate
+import studio
 
-# ------------------------------------------------------------------ constants
-R, CV, CP, PATM, TATM = 287.0, 800.0, 1087.0, 101325.0, 300.0
-GAM = CP / CV
-BORE, STROKE, ROD = 0.086, 0.086, 0.145            # m
-AP = math.pi * BORE ** 2 / 4                         # piston area, m^2
-RC = STROKE / 2                                      # crank radius, m
-VD = AP * STROKE                                     # displacement per cylinder, m^3
-LHV = 44e6                                           # J/kg fuel
-LHV_EFF = 0.7 * LHV                                  # effective (dissociation, real-gas cv)
-HW, TW = 300.0, 400.0                                # wall heat-transfer coeff (W/m2K), wall temp (K)
-CDV, DIN, DEX, LMAX = 0.65, 0.030, 0.026, 0.009      # valve Cd, diameters, max lift (m)
-IVO, IDUR, EVO, EDUR = 705.0, 235.0, 480.0, 250.0    # valve timing (deg, 0 = TDC intake)
-BURN, STEP = 55.0, 0.5                               # burn duration (deg), crank step (deg)
-
-
-def v4_layout(vang):
-    """V4 geometry. Cyl 1,2 = bank A (+V/2), cyl 3,4 = bank B (-V/2). Crank pin 1 (0 deg) carries
-    cyl 1 & 3, pin 2 (180 deg) carries cyl 2 & 4. A piston is at TDC when its crank pin points along
-    its bank axis, so kinematic angle = alpha + gamma - beta (mod 360). Which of the two crank
-    revolutions each cylinder fires in is chosen to make the firing intervals as even as possible."""
-    gamma, beta = [0, 180, 0, 180], [vang / 2, vang / 2, -vang / 2, -vang / 2]
-    best = None
-    for e in itertools.product((0, 1), repeat=4):
-        fire_at = [(360 - (gamma[k] - beta[k] + 360 * e[k])) % 720 for k in range(4)]
-        srt = sorted(fire_at)
-        gaps = [(srt[(j + 1) % 4] - srt[j]) % 720 or 720 for j in range(4)]
-        cost = float(np.var(gaps))
-        if best is None or cost < best[0] - 1e-9:
-            best = (cost, e, fire_at, gaps, srt)
-    _, e, fire_at, gaps, srt = best
-    offs = [(-(gamma[k] - beta[k] + 360 * e[k])) % 720 for k in range(4)]
-    order = [fire_at.index(a) + 1 for a in srt]
-    return dict(offs=offs, gamma=gamma, beta=beta, order=order, gaps=gaps)
-
-
-def valve_lift(th, opens, dur):
-    u = (th - opens) % 720
-    return LMAX * math.sin(math.pi * u / dur) ** 2 if u < dur else 0.0
-
-
-def orifice(dia, lift, p_up, t_up, p_dn):
-    """Compressible-ish orifice flow, choked-limited (kg/s)."""
-    dp = min(p_up - p_dn, 0.47 * p_up)
-    if dp <= 0 or lift <= 0:
-        return 0.0
-    area = min(math.pi * dia * lift, math.pi * dia ** 2 / 4)
-    return CDV * area * math.sqrt(2 * p_up / (R * t_up) * dp)
-
-
-class Cylinder:
-    """One open-system piston-cylinder."""
-
-    def __init__(self, n, off, q):
-        self.n, self.off, self.q = n, off, q
-        self.th = (-off) % 720
-        self.V = self.vol(self.th)
-        self.T, self.m = TATM, PATM * self.V / (R * TATM)
-        self.P, self.xb, self.mf, self.mf_set = PATM, 0.0, 0.0, False
-        self.mi = self.mo = self.Li = self.Le = 0.0
-        self.zero(); self.U0 = self.m * CV * self.T; self.last = None
-
-    @property
-    def vc(self):
-        return VD / (self.q["cr"] - 1)
-
-    def zero(self):
-        self.W = self.Qc = self.Ql = self.Ein = self.Eout = 0.0
-
-    def vol(self, th):
-        f = math.radians(th)
-        s = RC * (1 - math.cos(f)) + ROD - math.sqrt(ROD ** 2 - (RC * math.sin(f)) ** 2)
-        return AP * s + self.vc
-
-    def step(self, thg, dth, w, pman):
-        q = self.q
-        th = (thg - self.off) % 720
-        dt = math.radians(dth) / w
-        if th < self.th:                                   # a 720-deg cycle just finished
-            self.last = dict(W=self.W, Qc=self.Qc, Ql=self.Ql, Ein=self.Ein, Eout=self.Eout,
-                             mf=self.mf, dU=self.m * CV * self.T - self.U0)
-            self.zero(); self.U0 = self.m * CV * self.T; self.xb = 0.0; self.mf_set = False
-        self.th = th
-        Vn = self.vol(th); dV = Vn - self.V
-        P = self.m * R * self.T / self.V
-        self.Li, self.Le = valve_lift(th, IVO, IDUR), valve_lift(th, EVO, EDUR)
-        p_ex, t_ex = 1.1 * PATM, 850.0
-        ein = eout = mi = mo = 0.0
-        a = orifice(DIN, self.Li, pman, TATM, P)           # intake port -> cylinder
-        if a: mi += a; ein += a * CP * TATM
-        else:
-            b = orifice(DIN, self.Li, P, self.T, pman)
-            if b: mo += b; eout += b * CP * self.T
-        a = orifice(DEX, self.Le, p_ex, t_ex, P)           # exhaust back-flow
-        if a: mi += a; ein += a * CP * t_ex
-        else:
-            b = orifice(DEX, self.Le, P, self.T, p_ex)
-            if b: mo += b; eout += b * CP * self.T
-        lim = 0.4 * self.m / dt
-        if mo > lim: eout *= lim / mo; mo = lim
-        if th >= 220 and not self.mf_set and q["fire"][self.n]:
-            self.mf = self.m / (1 + q["afr"]); self.mf_set = True
-        if not q["fire"][self.n] and th >= 220: self.mf = 0.0
-        dxb, ba = 0.0, th - (360 - q["adv"])
-        if th > 300 and self.mf > 0:
-            xn = 0.0 if ba < 0 else 1 - math.exp(-5 * min(ba / BURN, 1) ** 3)
-            dxb = xn - self.xb; self.xb = xn
-        dQc = self.mf * LHV_EFF * 0.95 * min(1.0, q["afr"] / 14.7) * dxb
-        dQl = HW * (math.pi * BORE * self.V / AP + 2 * AP) * (self.T - TW) * dt
-        U = self.m * CV * self.T + dQc - dQl + (ein - eout) * dt - P * dV
-        self.m = max(self.m + (mi - mo) * dt, 1e-7)
-        self.T = min(max(U / (self.m * CV), 200.0), 3500.0)
-        self.W += P * dV; self.Qc += dQc; self.Ql += dQl
-        self.Ein += ein * dt; self.Eout += eout * dt
-        self.mi, self.mo, self.V = mi, mo, Vn
-        self.P = self.m * R * self.T / Vn
-
-
-def engine_outputs(cyls, rpm):
-    """Indicated power, torque, IMEP and efficiency from each cylinder's last completed 720-deg cycle."""
-    last = [c.last for c in cyls]
-    if any(l is None for l in last): return dict(power=0.0, torque=0.0, imep=0.0, eta=0.0, last=last)
-    work = sum(l["W"] for l in last); fuel = sum(l["mf"] for l in last) * LHV
-    power = work * rpm / 120
-    return dict(power=power / 1e3, torque=power / (rpm * math.pi / 30), imep=work / 4 / VD / 1e5,
-                eta=work / fuel if fuel > 0 else 0.0, last=last)
-
-
-def ideal_otto(cr, afr, pman):
-    """Closed-system air-standard Otto cycle with the same compression ratio and heat per kg."""
-    vc = VD / (cr - 1); v1, v2 = VD + vc, vc
-    q = 0.95 * min(1.0, afr / 14.7) * LHV_EFF / (1 + afr)
-    t2 = TATM * cr ** (GAM - 1); p2 = pman * cr ** GAM
-    t3 = t2 + q / CV; p3 = p2 * t3 / t2
-    a, b = np.linspace(v1, v2, 50), np.linspace(v2, v1, 50)
-    V = np.r_[a, v2, b, v1] * 1e3
-    P = np.r_[pman * (v1 / a) ** GAM, p3, p3 * (v2 / b) ** GAM, pman] / 1e3
-    return V, P, 1 - cr ** (1 - GAM)
+st.set_page_config(page_title="V4 Engine Lab · AME 310", page_icon="⚙️", layout="wide")
 
 
 @st.cache_data(show_spinner="Simulating engine...")
-def cycle_data(rpm, thr, adv, afr, cr, fire, vang):
-    """Warm up 4 cycles, then record one steady-state 720-deg cycle at 1-deg resolution.
-    The browser animation replays this cycle continuously (physics stays in Python)."""
-    q = dict(adv=adv, afr=afr, cr=cr, fire=list(fire))
-    lay = v4_layout(vang)
-    cyls = [Cylinder(i, lay["offs"][i], q) for i in range(4)]
-    w, pman, thg = rpm * math.pi / 30, PATM * (0.15 + 0.85 * thr / 100), 0.0
-    for _ in range(4 * 720):
-        thg = (thg + 1.0) % 720
-        for c in cyls: c.step(thg, 1.0, w, pman)
-    rec = {k: [[0.0] * 720 for _ in range(4)] for k in ("P", "T", "m", "V", "Li", "Le", "xb")}
-    for i in range(720):
-        for c in cyls:
-            rec["P"][c.n][i] = round(c.P / 1e3, 1); rec["T"][c.n][i] = round(c.T)
-            rec["m"][c.n][i] = round(c.m * 1e3, 3); rec["V"][c.n][i] = round(c.V * 1e3, 4)
-            rec["Li"][c.n][i] = round(c.Li / LMAX, 3); rec["Le"][c.n][i] = round(c.Le / LMAX, 3)
-            rec["xb"][c.n][i] = round(c.xb, 3)
-        thg = (thg + 1.0) % 720
-        for c in cyls: c.step(thg, 1.0, w, pman)
-    out = engine_outputs(cyls, rpm)
-    vid, pid, eta_id = ideal_otto(cr, afr, pman)
-    return dict(rec=rec, out=out, lay=lay, ideal=dict(V=[round(float(v), 4) for v in vid],
-                P=[round(float(p), 1) for p in pid]), eta_id=eta_id)
+def cycle_data(rpm, thr, adv, afr, cr, fire, vang, d):
+    return simulate(rpm, thr, adv, afr, cr, fire, vang, dict(d))
 
 
+# ------------------------------------------------------------------ animation (one iframe, no scrolling)
 ANIM_HTML = r"""
 <style>
-html,body{margin:0;background:#0b0f14;color:#dfe6ee;font:12px 'Segoe UI',system-ui,sans-serif}
-#wrap{background:radial-gradient(ellipse at 50% 0%,#14202d 0%,#0b0f14 80%);border:1px solid #1f2a36;border-radius:12px;padding:6px 6px 4px}
-canvas{width:100%;display:block}
-#bar{display:flex;align-items:center;gap:12px;padding:2px 8px 4px}
-button{background:#1a2430;color:#dfe6ee;border:1px solid #2a3a4c;border-radius:6px;padding:4px 14px;cursor:pointer}
-button:hover{border-color:#ff6b3d}#info{color:#7f93a8}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;overflow:hidden;background:#0b0c0f;color:#e8ecf1;font:12px 'Segoe UI',system-ui,sans-serif}
+.card{background:#12151a;border:1px solid #232a33;border-radius:12px;overflow:hidden}
+#eng{display:block;width:100%;height:285px;background:radial-gradient(ellipse at 50% 0%,#17202b 0%,#0e1115 75%)}
+.bar{display:flex;align-items:center;gap:8px;margin:8px 0;flex-wrap:wrap}
+button{background:#1a2029;color:#e8ecf1;border:1px solid #2b3643;border-radius:999px;padding:5px 16px;cursor:pointer;font-size:12px}
+button:hover{border-color:#ff6b3d}
+.chip{display:inline-flex;align-items:center;gap:6px;border:1px solid #2b3643;border-radius:999px;padding:3px 10px;color:#aab6c4;background:#12151a}
+.chip i{width:8px;height:8px;border-radius:50%;display:inline-block}
+.chip b{color:#fff;font-weight:600;min-width:74px;display:inline-block}
+#info{color:#7f8b99;margin-left:auto}
+.plots{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.plots canvas{display:block;width:100%;height:190px}
 </style>
-<div id="wrap"><canvas id="cv" width="1200" height="700"></canvas>
-<div id="bar"><button id="pp">Pause</button><span id="info"></span></div></div>
+<div class="card"><canvas id="eng"></canvas></div>
+<div class="bar"><button id="pp">Pause</button><span id="chips"></span><span id="info"></span></div>
+<div class="plots">
+  <div class="card"><canvas id="p0"></canvas></div><div class="card"><canvas id="p1"></canvas></div>
+  <div class="card"><canvas id="p2"></canvas></div><div class="card"><canvas id="p3"></canvas></div>
+</div>
 <script>
-const D=__DATA__, rd=1, ld=0.145*2/0.086, K=Math.PI/180;
+const D=__DATA__, rd=1, ld=D.ld, K=Math.PI/180;
 const shead=rd+ld+0.45+2/(D.cr-1)+0.05, mod=(a,b)=>((a%b)+b)%b;
-const c=document.getElementById("cv").getContext("2d");
 let alpha=0, paused=false, last=performance.now();
 document.getElementById("pp").onclick=e=>{paused=!paused;e.target.textContent=paused?"Resume":"Pause"};
-const cols=["#4cc9ff","#ffb347","#5be37d","#ff5d73"];
+const cols=["#4cc9ff","#ffb347","#5be37d","#ff5d73"], STR=["Intake","Compression","Power","Exhaust"];
+const chips=document.getElementById("chips");
+chips.innerHTML=[0,1,2,3].map(i=>`<span class="chip"><i style="background:${cols[i]}"></i>Cyl ${i+1} <b id="s${i}"></b></span>`).join(" ");
 const tc=T=>{const t=Math.min(Math.max((T-300)/2200,0),1);return `rgb(${50+205*t|0},${90+60*t-100*t*t|0},${230*(1-t)+25|0})`};
-const S=40, OX=120, X=x=>OX+x*S, Y=y=>440-(y+0.4)*S;      // engine view occupies y = 120..440
-const add=(p,u,s)=>[p[0]+u[0]*s,p[1]+u[1]*s];
-function path(P){c.beginPath();P.forEach((p,i)=>i?c.lineTo(X(p[0]),Y(p[1])):c.moveTo(X(p[0]),Y(p[1])));c.closePath()}
-function poly(P,fill,glow){c.save();if(glow){c.shadowColor=glow;c.shadowBlur=22}path(P);c.fillStyle=fill;c.fill();c.restore()}
-function metal(P,dark,light){const g=c.createLinearGradient(X(P[0][0]),Y(P[0][1]),X(P[1][0]),Y(P[1][1]));g.addColorStop(0,dark);g.addColorStop(.5,light);g.addColorStop(1,dark);path(P);c.fillStyle=g;c.fill();c.strokeStyle="#0b0f14";c.lineWidth=1;c.stroke()}
-function line(a,b,col,w,glow){c.save();if(glow){c.shadowColor=glow;c.shadowBlur=10}c.beginPath();c.moveTo(X(a[0]),Y(a[1]));c.lineTo(X(b[0]),Y(b[1]));c.lineWidth=w;c.strokeStyle=col;c.lineCap="round";c.stroke();c.restore()}
+const S=36, OX=30, X=x=>OX+x*S, Y=y=>285-(y+0.4)*S;
+const add=(c,u,s)=>[c[0]+u[0]*s,c[1]+u[1]*s];
+function path(c,P){c.beginPath();P.forEach((p,i)=>i?c.lineTo(X(p[0]),Y(p[1])):c.moveTo(X(p[0]),Y(p[1])));c.closePath()}
+function poly(c,P,fill,glow){c.save();if(glow){c.shadowColor=glow;c.shadowBlur=22}path(c,P);c.fillStyle=fill;c.fill();c.restore()}
+function metal(c,P,dark,light){const g=c.createLinearGradient(X(P[0][0]),Y(P[0][1]),X(P[1][0]),Y(P[1][1]));g.addColorStop(0,dark);g.addColorStop(.5,light);g.addColorStop(1,dark);path(c,P);c.fillStyle=g;c.fill();c.strokeStyle="#0b0c0f";c.lineWidth=1;c.stroke()}
+function line(c,a,b,col,w,glow){c.save();if(glow){c.shadowColor=glow;c.shadowBlur=10}c.beginPath();c.moveTo(X(a[0]),Y(a[1]));c.lineTo(X(b[0]),Y(b[1]));c.lineWidth=w;c.strokeStyle=col;c.lineCap="round";c.stroke();c.restore()}
 function quad(C,u,n,s0,s1,w){const a=add(C,u,s0),b=add(C,u,s1);return[add(a,n,-w),add(a,n,w),add(b,n,w),add(b,n,-w)]}
-function gauge(cx,cy,r,val,max,label,unit,col,dec){
-  const a0=.75*Math.PI,a1=2.25*Math.PI,f=Math.min(Math.max(val/max,0),1);
-  c.lineCap="round";c.lineWidth=9;c.strokeStyle="#1d2935";c.beginPath();c.arc(cx,cy,r,a0,a1);c.stroke();
-  c.save();c.shadowColor=col;c.shadowBlur=12;c.strokeStyle=col;c.beginPath();c.arc(cx,cy,r,a0,a0+(a1-a0)*f);c.stroke();c.restore();
-  c.fillStyle="#f2f6fb";c.font="bold 22px 'Segoe UI',sans-serif";c.textAlign="center";c.fillText(val.toFixed(dec),cx,cy+6);
-  c.fillStyle="#7f93a8";c.font="11px 'Segoe UI',sans-serif";c.fillText(unit,cx,cy+21);
-  c.fillStyle=col;c.font="bold 11px 'Segoe UI',sans-serif";c.textAlign="left";c.fillText(label,cx+r+14,cy-4);}
-function drawHUD(){
-  gauge(110,62,40,D.rpm,6000,"ENGINE SPEED","rpm","#ff6b3d",0);
-  gauge(410,62,40,D.power,100,"INDICATED POWER","kW","#4cc9ff",1);
-  gauge(710,62,40,D.torque,250,"TORQUE","N·m","#5be37d",0);
-  gauge(1010,62,40,D.eta*100,45,"EFFICIENCY","%","#ffb347",1);
-  c.fillStyle="#7f93a8";c.font="11px 'Segoe UI',sans-serif";c.textAlign="left";
-  c.fillText("ideal Otto "+(D.eta_id*100).toFixed(0)+" %",1010+54,cy2=62+12);
-  c.fillText("firing order "+D.order.join("-"),110+54,62+12);
-  c.strokeStyle="#1f2a36";c.lineWidth=1;c.beginPath();c.moveTo(10,118);c.lineTo(1190,118);c.moveTo(10,440);c.lineTo(1190,440);c.stroke();}
-var cy2;
+function fit(id){const cv=document.getElementById(id),r=cv.getBoundingClientRect(),d=window.devicePixelRatio||1;
+  const w=Math.max(Math.round(r.width*d),10),h=Math.max(Math.round(r.height*d),10);
+  if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h}
+  const c=cv.getContext("2d");c.setTransform(d,0,0,d,0,0);c.clearRect(0,0,r.width,r.height);return [c,r.width,r.height]}
 function drawEngine(){
-  const idx=mod(Math.floor(alpha),720);
+  const [c,w,h]=fit("eng"),idx=mod(Math.floor(alpha),720),sc=h/285;
+  c.translate(Math.max((w-1100*sc)/2,0),0);c.scale(sc,sc);
   [[0,2],[1,3]].forEach((ids,pn)=>{
-    const C=[6+12*pn,1.8], th0=mod(alpha-D.offs[ids[0]],720), psi=mod(th0+D.beta[ids[0]],360)*K;
+    const C=[6.2+12.6*pn,1.8], th0=mod(alpha-D.offs[ids[0]],720), psi=mod(th0+D.beta[ids[0]],360)*K;
     const pin=[C[0]+rd*Math.sin(psi),C[1]+rd*Math.cos(psi)];
     ids.forEach(i=>{
       const b=D.beta[i]*K,u=[Math.sin(b),Math.cos(b)],n=[Math.cos(b),-Math.sin(b)];
       const phi=mod(alpha-D.offs[i],720)*K,d=rd*Math.cos(phi)+Math.sqrt(ld*ld-(rd*Math.sin(phi))**2),top=d+0.45;
       const burning=D.xb[i][idx]>0&&D.xb[i][idx]<1;
-      poly(quad(C,u,n,top,shead,1.3),tc(D.T[i][idx]),burning?"#ff9a3c":null);
-      metal(quad(C,u,n,d,top,1.3),"#3b4654","#cfd8e3");
-      line(add(C,u,d),pin,"#05080b",8);line(add(C,u,d),pin,"#aab8c8",4);
-      [-1,1].forEach(sg=>line(add(add(C,u,ld-rd),n,sg*1.3),add(add(C,u,shead),n,sg*1.3),"#6b8199",4,"#2a7fbf"));
-      line(add(add(C,u,shead),n,-1.3),add(add(C,u,shead),n,1.3),"#8aa0b6",7);
+      poly(c,quad(C,u,n,top,shead,1.3),tc(D.T[i][idx]),burning?"#ff9a3c":null);
+      metal(c,quad(C,u,n,d,top,1.3),"#3b4654","#cfd8e3");
+      line(c,add(C,u,d),pin,"#05080b",8);line(c,add(C,u,d),pin,"#aab8c8",4);
+      [-1,1].forEach(sg=>line(c,add(add(C,u,ld-rd),n,sg*1.3),add(add(C,u,shead),n,sg*1.3),"#6b8199",4,"#2a7fbf"));
+      line(c,add(add(C,u,shead),n,-1.3),add(add(C,u,shead),n,1.3),"#8aa0b6",7);
       [[-1,D.Li[i][idx],"#37e07a","#16372a"],[1,D.Le[i][idx],"#ff5d73","#3a1a22"]].forEach(([sg,lf,on,off])=>{
-        const s0=shead-0.1-lf*0.35;poly(quad(add(C,n,sg*0.65),u,n,s0,s0+0.2,0.3),lf>1e-3?on:off,lf>1e-3?on:null)});
+        const s0=shead-0.1-lf*0.35;poly(c,quad(add(C,n,sg*0.65),u,n,s0,s0+0.2,0.3),lf>1e-3?on:off,lf>1e-3?on:null)});
       if(burning){const p=add(C,u,shead-0.45),g=c.createRadialGradient(X(p[0]),Y(p[1]),1,X(p[0]),Y(p[1]),22);
         g.addColorStop(0,"#ffffff");g.addColorStop(.35,"#ffe066");g.addColorStop(1,"rgba(255,140,40,0)");
         c.fillStyle=g;c.beginPath();c.arc(X(p[0]),Y(p[1]),22,0,7);c.fill()}
-      const left=D.beta[i]<0,lx=left?C[0]-5.9:C[0]+5.9;c.textAlign=left?"left":"right";
+      const left=D.beta[i]<0,lx=left?C[0]-5.6:C[0]+5.6;c.textAlign=left?"left":"right";
       c.fillStyle=cols[i];c.font="bold 13px 'Segoe UI',sans-serif";c.fillText("CYL "+(i+1),X(lx),Y(7.3));
       c.fillStyle="#9fb3c8";c.font="11px 'Segoe UI',sans-serif";
-      c.fillText(`${D.m[i][idx].toFixed(2)} g | ${D.P[i][idx].toFixed(0)} kPa | ${D.T[i][idx]} K`,X(lx),Y(6.9));
+      c.fillText(`${D.m[i][idx].toFixed(2)} g | ${D.P[i][idx].toFixed(0)} kPa | ${D.T[i][idx]} K`,X(lx),Y(6.8));
     });
-    line(C,pin,"#ff5a36",10,"#ff5a36");c.beginPath();c.arc(X(C[0]),Y(C[1]),10,0,7);c.fillStyle="#cfd8e3";c.fill();c.strokeStyle="#05080b";c.lineWidth=2;c.stroke();
+    line(c,C,pin,"#ff5a36",10,"#ff5a36");c.beginPath();c.arc(X(C[0]),Y(C[1]),10,0,7);c.fillStyle="#cfd8e3";c.fill();c.strokeStyle="#05080b";c.lineWidth=2;c.stroke();
     c.beginPath();c.arc(X(pin[0]),Y(pin[1]),7,0,7);c.fillStyle="#ff5a36";c.fill();
-    c.fillStyle="#7f93a8";c.font="bold 11px 'Segoe UI',sans-serif";c.textAlign="center";c.fillText(`CRANK PIN ${pn+1}  (cyl ${ids[0]+1} & ${ids[1]+1})`,X(C[0]),Y(0.05));
+    c.fillStyle="#7f8b99";c.font="bold 11px 'Segoe UI',sans-serif";c.textAlign="center";c.fillText(`CRANK PIN ${pn+1}  (cyl ${ids[0]+1} & ${ids[1]+1})`,X(C[0]),Y(0.05));
   });
 }
-function plot(x0,y0,w,h,title,series,xr,yr,cur,xl){
-  const L=40,B=22,T=22,pw=w-L-10,ph=h-B-T;c.save();
-  c.fillStyle="#e6eef7";c.font="bold 11px 'Segoe UI',sans-serif";c.textAlign="left";c.fillText(title,x0+L,y0+14);
-  const px=v=>x0+L+(v-xr[0])/(xr[1]-xr[0])*pw,py=v=>y0+T+ph-(v-yr[0])/(yr[1]-yr[0])*ph;
-  c.strokeStyle="#1b2733";c.lineWidth=1;for(let k=0;k<=4;k++){const y=y0+T+ph*k/4;c.beginPath();c.moveTo(x0+L,y);c.lineTo(x0+L+pw,y);c.stroke()}
-  c.strokeStyle="#2a3a4c";c.strokeRect(x0+L,y0+T,pw,ph);
-  c.fillStyle="#7f93a8";c.font="10px 'Segoe UI',sans-serif";c.textAlign="right";
-  const f=v=>v==0?"0":v<10?v.toFixed(2):v.toFixed(0);c.fillText(f(yr[1]),x0+L-4,y0+T+8);c.fillText(f(yr[0]),x0+L-4,y0+T+ph);
-  c.textAlign="center";c.fillText(xl,x0+L+pw/2,y0+h-5);
+function plot(id,title,series,xr,yr,cur,xl){
+  const [c,w,h]=fit(id),L=42,B=22,T=24,pw=w-L-10,ph=h-B-T;
+  c.fillStyle="#e8ecf1";c.font="bold 11px 'Segoe UI',sans-serif";c.textAlign="left";c.fillText(title,L,15);
+  const px=v=>L+(v-xr[0])/(xr[1]-xr[0])*pw,py=v=>T+ph-(v-yr[0])/(yr[1]-yr[0])*ph;
+  c.strokeStyle="#1d242d";c.lineWidth=1;for(let k=0;k<=4;k++){const y=T+ph*k/4;c.beginPath();c.moveTo(L,y);c.lineTo(L+pw,y);c.stroke()}
+  c.strokeStyle="#2b3643";c.strokeRect(L,T,pw,ph);
+  c.fillStyle="#7f8b99";c.font="10px 'Segoe UI',sans-serif";c.textAlign="right";
+  const f=v=>v==0?"0":v<10?v.toFixed(2):v.toFixed(0);c.fillText(f(yr[1]),L-4,T+8);c.fillText(f(yr[0]),L-4,T+ph);
+  c.textAlign="center";c.fillText(xl,L+pw/2,h-6);
   series.forEach(s=>{c.beginPath();s.x.forEach((v,i)=>i?c.lineTo(px(v),py(s.y[i])):c.moveTo(px(v),py(s.y[i])));
-    c.strokeStyle=s.col;c.lineWidth=1.8;c.shadowColor=s.col;c.shadowBlur=5;c.setLineDash(s.dash?[6,4]:[]);c.stroke()});
-  c.shadowBlur=0;c.setLineDash([]);
-  if(cur){if(cur.line){c.beginPath();c.moveTo(px(cur.x),y0+T);c.lineTo(px(cur.x),y0+T+ph);c.strokeStyle="rgba(255,255,255,.45)";c.stroke()}
-    else{c.beginPath();c.arc(px(cur.x),py(cur.y),4.5,0,7);c.fillStyle="#ffffff";c.shadowColor="#ff6b3d";c.shadowBlur=12;c.fill()}}
-  c.restore();
+    c.strokeStyle=s.col;c.lineWidth=1.8;c.setLineDash(s.dash?[5,3]:[]);c.stroke()});
+  c.setLineDash([]);
+  if(cur.line){c.beginPath();c.moveTo(px(cur.x),T);c.lineTo(px(cur.x),T+ph);c.strokeStyle="rgba(255,255,255,.45)";c.stroke()}
+  else{c.beginPath();c.arc(px(cur.x),py(cur.y),4,0,7);c.fillStyle="#fff";c.fill()}
 }
 const mx=a=>Math.max(...a.flat()), idxs=Array.from({length:720},(_,i)=>i);
 function drawPlots(){
-  const idx=mod(Math.floor(alpha),720),Yp=444,W=300,H=254;
-  const ser=k=>D[k].map((y,i)=>({x:idxs,y,col:cols[i]}));
-  plot(0,Yp,W,H,"CYLINDER PRESSURE (kPa)",ser("P"),[0,720],[0,mx(D.P)*1.05],{x:idx,line:1},"crank angle (deg)");
-  plot(300,Yp,W,H,"P-V CYL 1: open vs ideal Otto",[{x:D.V[0],y:D.P[0],col:"#ff6b3d"},{x:D.ideal.V,y:D.ideal.P,col:"#4cc9ff",dash:1}],[0,Math.max(...D.ideal.V)*1.02],[0,Math.max(mx(D.P),mx([D.ideal.P]))*1.05],{x:D.V[0][idx],y:D.P[0][idx]},"V (L)");
-  plot(600,Yp,W,H,"GAS TEMPERATURE (K)",ser("T"),[0,720],[0,mx(D.T)*1.05],{x:idx,line:1},"crank angle (deg)");
-  plot(900,Yp,W,H,"TRAPPED MASS, open system (g)",ser("m"),[0,720],[0,mx(D.m)*1.05],{x:idx,line:1},"crank angle (deg)");
+  const idx=mod(Math.floor(alpha),720), ser=k=>D[k].map((y,i)=>({x:idxs,y,col:cols[i]}));
+  plot("p0","Cylinder pressure (kPa)",ser("P"),[0,720],[0,mx(D.P)*1.05],{x:idx,line:1},"crank angle (deg)");
+  plot("p1","P-V cyl 1 vs ideal Otto (dashed)",[{x:D.V[0],y:D.P[0],col:"#ff6b3d"},{x:D.ideal.V,y:D.ideal.P,col:"#4cc9ff",dash:1}],
+       [0,Math.max(...D.ideal.V)*1.02],[0,Math.max(mx(D.P),mx([D.ideal.P]))*1.05],{x:D.V[0][idx],y:D.P[0][idx]},"V (L)");
+  plot("p2","Gas temperature (K)",ser("T"),[0,720],[0,mx(D.T)*1.05],{x:idx,line:1},"crank angle (deg)");
+  plot("p3","Trapped mass (g)",ser("m"),[0,720],[0,mx(D.m)*1.05],{x:idx,line:1},"crank angle (deg)");
 }
 function frame(now){const dt=Math.min(Math.max((now-last)/1000,0),0.05);last=now;
   if(!paused)alpha=(alpha+D.speed*360*dt)%720;
-  c.clearRect(0,0,1200,700);drawHUD();drawEngine();drawPlots();
-  document.getElementById("info").textContent=`crank angle ${alpha.toFixed(0)} / 720 deg  |  ${D.rpm} rpm (animation slowed to ${D.speed} rev/s)`;
+  drawEngine();drawPlots();
+  for(let i=0;i<4;i++)document.getElementById("s"+i).textContent=STR[Math.floor(mod(alpha-D.offs[i],720)/180)];
+  document.getElementById("info").textContent=`${alpha.toFixed(0)} / 720 deg · ${D.rpm} rpm shown at ${D.speed} rev/s`;
   requestAnimationFrame(frame)}
 requestAnimationFrame(frame);
 </script>
 """
 
-# ------------------------------------------------------------------ page
-st.set_page_config(page_title="V4 Open-System Lab", layout="wide")
-st.markdown("""<style>
-.block-container{padding-top:1.2rem}
-[data-testid="stMetric"]{background:#141a22;border:1px solid #1f2a36;border-left:4px solid #ff6b3d;border-radius:10px;padding:10px 14px}
-[data-testid="stMetricValue"]{color:#f2f6fb}
-</style>""", unsafe_allow_html=True)
-st.title("V4 Engine Lab: Open-System Piston-Cylinders")
-st.caption("AME 310. Each cylinder is an open system: mass enters and leaves through the valves while the piston "
-           "moves and combustion adds energy. Move any slider and the engine re-solves and keeps running.")
-
-with st.sidebar:
-    st.header("Engine controls")
-    speed = st.slider("Animation speed (crank rev/s)", 0.1, 3.0, 0.5, 0.1)
-    rpm = st.slider("Engine speed (rpm)", 800, 6000, 2500, 100)
-    thr = st.slider("Throttle (%)", 5, 100, 100, 5)
-    adv = st.slider("Spark advance (deg BTDC)", 0, 45, 25)
-    afr = st.slider("Air/fuel ratio", 10.0, 18.0, 14.7, 0.1)
-    cr = st.slider("Compression ratio", 7.0, 13.0, 10.0, 0.5)
-    vang = st.slider("V-bank angle (deg)", 45, 110, 90, 5)
-    st.subheader("Cylinders firing")
-    fire = tuple(st.checkbox(f"Cylinder {i+1}", True) for i in range(4))
-    cyl_sel = st.selectbox("Energy balance for cylinder", [1, 2, 3, 4]) - 1
-
-R_ = cycle_data(rpm, thr, adv, afr, cr, fire, vang)
-o, lay, eta_id = R_["out"], R_["lay"], R_["eta_id"]
-payload = dict(R_["rec"], ideal=R_["ideal"], offs=lay["offs"], beta=lay["beta"], order=lay["order"],
-               cr=cr, rpm=rpm, speed=speed, power=o["power"], torque=o["torque"], eta=o["eta"], eta_id=eta_id,
-               energy=[{k: round(v, 3) for k, v in l_.items() if k in ("Qc", "Ql", "Ein", "Eout", "W", "dU")}
-                       for l_ in o["last"]])
-data_json = json.dumps(payload)
+CSS = """<style>
+.block-container{padding-top:3.2rem;padding-bottom:1rem;max-width:1500px}
+h1{font-size:1.9rem!important;padding:0!important}
+[data-testid="stHeader"]{background:transparent}
+[data-testid="stMetric"]{background:#12151a;border:1px solid #232a33;border-radius:12px;padding:6px 14px}
+[data-testid="stMetricLabel"]{color:#8a95a3}
+[data-testid="stMetricValue"]{color:#f2f6fb;font-size:1.5rem}
+.pill{display:inline-block;border:1px solid #2b3643;border-radius:999px;padding:2px 12px;margin-right:6px;color:#aab6c4;font-size:.78rem;background:#12151a}
+.pill.hot{border-color:#ff6b3d;color:#ff9a7a}
+.eyebrow{color:#ff6b3d;font-size:.78rem;letter-spacing:.08em;text-transform:uppercase;margin:0}
+.sec{color:#7f8b99;font-size:.8rem;letter-spacing:.06em;text-transform:uppercase;margin:.5rem 0 .3rem}
+.panel{background:#12151a;border:1px solid #232a33;border-radius:12px;padding:14px 18px;margin:.4rem 0}
+h1{margin-bottom:.2rem!important}
+button[data-baseweb="tab"]{font-size:.95rem}
+</style>"""
+st.markdown(CSS, unsafe_allow_html=True)
 
 
 def show_html(html, height):
@@ -330,23 +149,303 @@ def show_html(html, height):
         components.html(html, height=height)
 
 
-show_html(ANIM_HTML.replace("__DATA__", data_json), 745)
-st.caption("End view along the crankshaft. Left = crank pin 1 (cyl 1 & 3), right = crank pin 2 (cyl 2 & 4). "
-           "Gas colour = temperature; green valve = intake open, red = exhaust open; gold = combustion.")
+# ------------------------------------------------------------------ sidebar
+with st.sidebar:
+    st.markdown("### ⚙️ Engine controls")
+    speed = st.slider("Animation speed (crank rev/s)", 0.1, 3.0, 0.5, 0.1)
+    rpm = st.slider("Engine speed (rpm)", 800, 6000, 2500, 100)
+    thr = st.slider("Throttle (%)", 5, 100, 100, 5)
+    adv = st.slider("Spark advance (deg BTDC)", 0, 45, 25)
+    afr = st.slider("Air/fuel ratio", 10.0, 18.0, 14.7, 0.1)
+    cr = st.slider("Compression ratio", 7.0, 13.0, 10.0, 0.5)
+    octane = st.select_slider("Fuel octane (RON)", [87, 91, 95, 98, 102], 95)
+    vang = st.slider("V-bank angle (deg)", 45, 110, 90, 5)
+    design = studio.design_inputs(vang)
+    dkey = tuple(design.items())
+    st.markdown("**Cylinders firing**")
+    fire = tuple(st.checkbox(f"Cylinder {i+1}", True) for i in range(4))
+    cyl_sel = st.selectbox("Energy balance for cylinder", [1, 2, 3, 4]) - 1
 
-l = o["last"][cyl_sel]
-rows = {"Combustion heat Qcomb": l["Qc"], "Wall loss -Qloss": -l["Ql"], "Gas in +m·h": l["Ein"],
-        "Gas out -m·h": -l["Eout"], "Boundary work -W": -l["W"], "Change in internal energy ΔU": l["dU"]}
-st.subheader(f"Cylinder {cyl_sel+1} energy balance over one 720° cycle (J)")
-st.markdown("| Term | J |\n|---|---:|\n" + "\n".join(f"| {k} | {v:+.2f} |" for k, v in rows.items()))
-res = l["dU"] - (l["Qc"] - l["Ql"] + l["Ein"] - l["Eout"] - l["W"])
-st.caption(f"First law for the open system: ΔU = Qcomb − Qloss + Σm·h(in) − Σm·h(out) − W. Residual {res:.1e} J.")
+R_ = cycle_data(rpm, thr, adv, afr, cr, fire, vang, dkey)
+o, lay, eta_id = R_["out"], R_["lay"], R_["eta_id"]
 
-st.subheader("Missions")
-ok = [o["power"] >= 70 and rpm <= 5000, o["power"] >= 15 and o["eta"] >= 0.35 and all(fire),
-      sum(fire) == 3 and o["power"] >= 40 and o["eta"] >= 0.33]
-for i, t in enumerate(["Power: at least 70 kW at 5000 rpm or below",
-                       "Efficiency: at least 35 % with all 4 firing and at least 15 kW",
-                       "Cylinder cut-out: 3 firing, at least 40 kW at 33 % or better"]):
-    (st.success if ok[i] else st.info)(f"{'COMPLETE' if ok[i] else 'Active'}: {i+1}. {t}")
-st.caption("Hint: raise compression ratio and tune spark for efficiency; raise rpm for power.")
+# ------------------------------------------------------------------ header
+st.markdown('<p class="eyebrow">AME 310 · Thermodynamics · Virtual lab</p>', unsafe_allow_html=True)
+st.title("V4 Engine: Open-System Piston-Cylinders")
+st.markdown('<span class="pill">Intermediate</span><span class="pill">Interactive</span>'
+            '<span class="pill hot">Live simulation</span>', unsafe_allow_html=True)
+
+tab_sim, tab_live, tab_part, tab_energy, tab_learn, tab_mis = st.tabs(["Simulator", "Live control", "Components", "Energy balance", "Learn", "Missions"])
+
+# ------------------------------------------------------------------ tab 1: simulator
+with tab_sim:
+    st.markdown(f'<p class="sec">01 · Results · V{vang}° V4 · firing order {"-".join(map(str, lay["order"]))} · '
+                f'intervals {" / ".join(f"{g:.0f}" for g in lay["gaps"])}° crank</p>', unsafe_allow_html=True)
+    m = st.columns(5)
+    m[0].metric("Indicated power", f"{o['power']:.1f} kW"); m[1].metric("Torque", f"{o['torque']:.0f} N·m")
+    m[2].metric("IMEP", f"{o['imep']:.1f} bar"); m[3].metric("Indicated efficiency", f"{o['eta']*100:.1f} %")
+    m[4].metric("Ideal Otto efficiency", f"{eta_id*100:.1f} %")
+
+    ki = studio.knock(R_, design, rpm, octane)
+    k1, k2 = st.columns(2)
+    k1.metric("Knock index (1 or more knocks)", f"{ki:.2f}")
+    k2.metric("Peak cylinder pressure", f"{max(map(max, R_['rec']['P']))/100:.0f} bar")
+    if ki >= 1:
+        st.warning("Knock likely. Retard the spark, lower the compression ratio or use higher-octane fuel.")
+    payload = dict(R_["rec"], ideal=R_["ideal"], offs=lay["offs"], beta=lay["beta"], order=lay["order"],
+                   cr=cr, rpm=rpm, speed=speed, ld=2 * design["rod"] / design["stroke"])
+    show_html(ANIM_HTML.replace("__DATA__", json.dumps(payload)), 560)
+    st.caption("End view along the crankshaft. Gas colour = temperature; green valve = intake open, red = exhaust open; "
+               "gold = combustion. The animation replays one steady-state 720° cycle computed by the open-system model.")
+
+with tab_live:
+    st.caption("Open this tab and switch on Run engine. Spark, mixture and design come from the sidebar.")
+    studio.live_drive(*studio.torque_map(adv, afr, cr, fire, vang, dkey))
+with tab_part:
+    studio.component_tab(R_, design, rpm)
+
+# ------------------------------------------------------------------ shared numbers
+last_cycle = o["last"]
+W_tot = sum(x["W"] for x in last_cycle)
+mf_tot = sum(x["mf"] for x in last_cycle)
+peakP = max(max(c) for c in R_["rec"]["P"])           # kPa
+peakT = max(max(c) for c in R_["rec"]["T"])           # K
+spread = max(lay["gaps"]) - min(lay["gaps"])
+n_fire = sum(fire)
+GAMMA = 1087.0 / 800.0
+
+# ------------------------------------------------------------------ tab 2: energy balance
+with tab_energy:
+    l = last_cycle[cyl_sel]
+    st.markdown(f'<p class="sec">03 · First law · cylinder {cyl_sel+1} · one 720° cycle</p>', unsafe_allow_html=True)
+    rows = {"Combustion heat Qcomb": l["Qc"], "Wall loss −Qloss": -l["Ql"], "Gas in +m·h": l["Ein"],
+            "Gas out −m·h": -l["Eout"], "Boundary work −W": -l["W"], "Change in internal energy ΔU": l["dU"]}
+    c1, c2 = st.columns([3, 2])
+    with c1:
+        st.markdown("| Term | J |\n|---|---:|\n" + "\n".join(f"| {k} | {v:+.2f} |" for k, v in rows.items()))
+        res = l["dU"] - (l["Qc"] - l["Ql"] + l["Ein"] - l["Eout"] - l["W"])
+        st.caption(f"ΔU = Qcomb − Qloss + Σm·h(in) − Σm·h(out) − W. Residual {res:.1e} J.")
+    with c2:
+        short = ["Qcomb", "-Qloss", "+m·h in", "-m·h out", "-W", "dU"]
+        st.bar_chart({k: v for k, v in zip(short, rows.values())}, horizontal=True, height=300)
+
+    st.markdown('<p class="sec">04 · Where did the combustion heat go?</p>', unsafe_allow_html=True)
+    if l["Qc"] > 1e-6:
+        g_net = l["Eout"] - l["Ein"]
+        e1, e2, e3, e4 = st.columns(4)
+        e1.metric("Useful boundary work", f"{l['W']/l['Qc']*100:.0f} %")
+        e2.metric("Lost through the walls", f"{l['Ql']/l['Qc']*100:.0f} %")
+        e3.metric("Carried out as net gas enthalpy", f"{g_net/l['Qc']*100:.0f} %")
+        e4.metric("Left stored in the gas (ΔU)", f"{l['dU']/l['Qc']*100:.1f} %")
+        st.caption("Over a full cycle the gas returns to its starting state, so ΔU is about zero and the other three shares add "
+                   "to 100 % of the heat released. The exhaust share is the biggest loss in most engines.")
+    else:
+        st.info("This cylinder is switched off, so there is no combustion heat. Its work is negative: it only pumps gas.")
+    with st.expander("What does each row of the table mean?"):
+        st.markdown(
+            "- **Qcomb**: heat released by burning the fuel. It is zero until the spark and follows the Wiebe curve.\n"
+            "- **−Qloss**: heat conducted through the cylinder walls, h·A·(T − T_wall). Hot gas loses more.\n"
+            "- **+m·h in / −m·h out**: energy carried by gas crossing the valves. It is enthalpy (h = c_p·T), not internal "
+            "energy, because it includes the flow work needed to push the gas across the boundary.\n"
+            "- **−W**: boundary work ∫P dV. Positive W means the gas pushed the piston; the minus sign shows it leaving the system.\n"
+            "- **ΔU**: change in stored internal energy over the cycle. It should be about zero in steady running.")
+
+# ------------------------------------------------------------------ tab 3: learn
+with tab_learn:
+    level = st.radio("Level", ["Beginner", "Technical"], horizontal=True, label_visibility="collapsed")
+    st.markdown('<p class="sec">05 · The big idea</p>', unsafe_allow_html=True)
+    if level == "Beginner":
+        st.markdown("An engine cylinder is like a pump with doors. On the **intake** stroke the piston moves down and pulls in "
+                    "air and fuel; on **compression** it squeezes the mixture; a spark starts **power**, where hot gas pushes the "
+                    "piston down; and on **exhaust** the piston pushes the burnt gas out. One cycle is two turns of the crankshaft "
+                    "(720°). Because gas goes in and out, the cylinder is an *open system*, not a sealed box.")
+    else:
+        st.markdown("Each cylinder is a control volume. **Mass:** dm/dt = ṁ_in − ṁ_out. **Energy:** "
+                    "dU/dt = Q̇_comb − Q̇_loss + Σṁ·c_p·T_up − P·dV/dt, with U = m·c_v·T. Valve flow uses a choked-limited orifice "
+                    "equation, combustion follows a Wiebe burn curve, and piston motion comes from slider-crank kinematics. "
+                    "Indicated work is W = ∮P dV, so power = W·N/120 for all cylinders at N rpm.")
+
+    t_how, t_thermo, t_plots, t_limits = st.tabs(["How the simulation works", "The thermodynamics", "Reading the plots",
+                                                   "Limits and glossary"])
+
+    with t_how:
+        st.markdown("The program steps through one crank degree at a time. Each step does the same five jobs for every cylinder.")
+        st.markdown("**1. Geometry.** Slider-crank kinematics give the volume at crank angle θ:")
+        st.latex(r"V(\theta)=V_c+A_p\left[r(1-\cos\theta)+l-\sqrt{l^2-r^2\sin^2\theta}\right]")
+        st.markdown("Here r is the crank radius (half the stroke), l is the rod length and A_p is the piston area. The clearance "
+                    "volume V_c comes from the compression ratio you pick. Each time step lasts Δt = Δθ/ω, where ω = 2πN/60.")
+        st.markdown("**2. Valves.** Lift follows a sin² curve over the opening period. Flow through the opening is an orifice "
+                    "equation, limited at 47 % of the upstream pressure to mimic choking:")
+        st.latex(r"\dot m = C_d\,A\sqrt{2\rho_{up}\,\Delta P},\qquad A=\pi d\,L_{valve}")
+        st.markdown("Gas moves from high to low pressure, so back-flow into the intake or exhaust happens on its own when the "
+                    "valves overlap. The intake manifold pressure is P_atm·(0.15 + 0.85·throttle). The exhaust sits at "
+                    "1.1 atm and 850 K.")
+        st.markdown("**3. Combustion.** At the spark the fuel mass is fixed as m_trapped/(1 + AFR). The fraction burned follows "
+                    "a Wiebe curve over 55° of crank rotation:")
+        st.latex(r"x_b=1-\exp\!\left[-5\left(\frac{\theta-\theta_{spark}}{55^\circ}\right)^3\right],\qquad "
+                 r"\delta Q_{comb}=m_f\,(0.7\,LHV)(0.95)\min\!\left(1,\tfrac{AFR}{14.7}\right)\delta x_b")
+        st.markdown("**4. First-law update.** The gas energy is updated, then temperature and pressure follow from it:")
+        st.latex(r"U_{new}=U+\delta Q_{comb}-\delta Q_{loss}+(\dot m_{in}h_{in}-\dot m_{out}h_{out})\Delta t-P\,dV"
+                 r"\;\Rightarrow\;T=\frac{U}{m\,c_v},\quad P=\frac{mRT}{V}")
+        st.markdown("**5. Record and replay.** The model first runs 4 warm-up cycles so start-up effects die out. It then records "
+                    "one steady 720° cycle. The browser animation replays that recording, so the physics runs once in Python "
+                    "each time you move a slider, not on every animation frame.")
+        st.markdown("**How the V4 firing order is found.** Two crank pins sit 180° apart. A piston is at top dead centre when "
+                    "its crank pin points along its bank axis, so tilting a bank by half the V angle shifts that cylinder's phase. "
+                    "The program tries every way to assign the cylinders to the two crank revolutions and keeps the one with the "
+                    "most even firing intervals.")
+
+    with t_thermo:
+        st.markdown("#### Why an open system?")
+        st.markdown("A closed system has a fixed mass. A cylinder gains mass at intake and loses it at exhaust, so we use a "
+                    "**control volume**. The first law for a control volume, ignoring kinetic and potential energy, is:")
+        st.latex(r"\frac{dU_{cv}}{dt}=\dot Q-\dot W+\sum \dot m_{in}h_{in}-\sum \dot m_{out}h_{out}")
+        st.markdown("Each term is a rate in watts. Heat comes from combustion (in) and wall loss (out). Work is the piston "
+                    "boundary work P dV/dt. The flow terms use **enthalpy** h = u + Pv. The Pv part is flow work: the energy "
+                    "needed to push a gas parcel into or out of the cylinder.")
+        st.markdown("#### The gas model")
+        st.markdown(f"Air is an ideal gas with constant c_v = 800 J/kg·K and c_p = 1087 J/kg·K. That gives R = c_p − c_v = 287 "
+                    f"J/kg·K and γ = c_p/c_v = **{GAMMA:.3f}**. Real air at room temperature has γ = 1.4, but hot burnt gas has "
+                    "a lower value, so a single smaller γ is a fair compromise for the whole cycle.")
+        st.latex(r"u=c_vT,\qquad h=c_pT,\qquad PV=mRT")
+        st.markdown("#### Work and the P-V diagram")
+        st.markdown("Boundary work is the area enclosed on the P-V diagram. The big loop from compression, combustion and "
+                    "expansion is positive work. The small loop from intake and exhaust is usually negative and is called the "
+                    "**pumping loss**. Throttling makes that small loop larger.")
+        st.latex(r"W_{net}=\oint P\,dV,\qquad \text{IMEP}=\frac{W_{net}}{V_d},\qquad \text{Power}=\frac{W_{net}\,N}{120}")
+        st.markdown("The factor 120 appears because a four-stroke engine completes one cycle every two revolutions, so there "
+                    "are N/120 cycles per second.")
+        st.markdown("#### The ideal Otto cycle (the dashed curve)")
+        st.markdown("The air-standard Otto cycle uses four idealised steps: isentropic compression, constant-volume heat addition, "
+                    "isentropic expansion and constant-volume heat rejection. It has no valves, no heat loss and instant burning. "
+                    "Its efficiency depends only on the compression ratio:")
+        st.latex(r"\eta_{Otto}=1-\frac{1}{CR^{\gamma-1}}")
+        st.markdown("#### Why the real engine does worse")
+        st.markdown("- Combustion takes time, so some heat is released after the piston has started down.\n"
+                    "- The walls take heat that could have become work.\n"
+                    "- Hot gas leaves through the exhaust valve with its enthalpy still in it.\n"
+                    "- Moving gas through the valves costs pumping work.\n"
+                    "- Combustion is not complete, which is the 0.95 factor, and the 0.7 factor on the fuel heating value stands "
+                    "in for dissociation and real-gas effects.")
+        st.markdown("#### The second law sets the ceiling")
+        st.markdown("No heat engine can beat the Carnot efficiency between its hottest and coldest temperatures. The ladder below "
+                    "uses this run's live numbers. Each step down is a real, nameable loss.")
+        lad1, lad2, lad3 = st.columns(3)
+        lad1.metric("Carnot limit", f"{(1 - 300.0 / peakT) * 100:.0f} %", help=f"1 − 300 K / {peakT:.0f} K (peak gas temperature)")
+        lad2.metric("Ideal Otto", f"{eta_id * 100:.1f} %", help="Depends only on CR and γ")
+        lad3.metric("This simulation", f"{o['eta'] * 100:.1f} %", help="Indicated efficiency from the open-system model")
+        st.markdown("#### Your numbers, step by step")
+        st.markdown("These come from the run on the Simulator tab, so they change when you move the sliders.")
+        st.latex(rf"W_{{net}}=\sum_{{4\ cyl}} \oint P\,dV = {W_tot:,.0f}\ \text{{J per cycle}}")
+        st.latex(rf"\text{{Power}}=\frac{{{W_tot:,.0f}\times {rpm}}}{{120}}={o['power']:.1f}\ \text{{kW}}")
+        st.latex(rf"\text{{IMEP}}={o['imep']:.2f}\ \text{{bar}},\qquad \text{{Torque}}=\frac{{\text{{Power}}}}{{\omega}}={o['torque']:.0f}\ \text{{N·m}}")
+        st.latex(rf"\eta=\frac{{W_{{net}}}}{{m_f\,LHV}}=\frac{{{W_tot:,.0f}}}{{{mf_tot*1000:.3f}\ \text{{g}}\times 44\ \text{{MJ/kg}}}}={o['eta']*100:.1f}\%")
+
+    with t_plots:
+        st.markdown("**Cylinder pressure.** Each coloured line is one cylinder. The tall spike is the power stroke, right after "
+                    "the spark near top dead centre. The spikes are spaced by the firing intervals, so changing the V angle "
+                    "moves them. The low flat parts are intake and exhaust.")
+        st.markdown("**P-V diagram (cylinder 1).** The orange loop is the real open-system cycle. The dashed blue loop is the "
+                    "ideal Otto cycle. The area inside each loop is work, so the dashed loop being bigger shows the losses at a glance.")
+        st.markdown("**Gas temperature.** Temperature rises during compression, jumps when the charge burns, then falls during "
+                    "expansion and exhaust blowdown. The peak sets how much heat the walls take.")
+        st.markdown("**Trapped mass.** The mass climbs while the intake valve is open and drops when the exhaust valve opens. "
+                    "Small wiggles where both valves are open are valve overlap and back-flow. More mass trapped means more "
+                    "air and fuel, which means more work.")
+        st.markdown("**Stroke chips.** Under the animation, each cylinder shows its stroke. Notice that no two cylinders are "
+                    "in the power stroke at the same time in a 90° V4. Their power strokes are 90 to 270° apart.")
+
+    with t_limits:
+        st.markdown("#### What this model does not include")
+        st.markdown("- Constant specific heats; real c_v and c_p rise with temperature.\n"
+                    "- Air only: no change in gas composition during or after combustion.\n"
+                    "- Fixed intake and exhaust conditions, so no manifold pressure waves.\n"
+                    "- Constant wall temperature and heat-transfer coefficient.\n"
+                    "- No knock model. The peak pressure shown in the missions is a stand-in for knock risk.\n"
+                    "- Indicated values only: no friction, so results are higher than brake output.")
+        st.markdown("#### Glossary")
+        st.markdown("- **TDC / BDC**: top and bottom dead centre, the ends of piston travel.\n"
+                    "- **BTDC**: degrees before top dead centre, used for spark advance.\n"
+                    "- **CR**: compression ratio, (V_d + V_c)/V_c.\n"
+                    "- **AFR**: air-fuel ratio by mass. 14.7 is stoichiometric for petrol.\n"
+                    "- **LHV**: lower heating value, the heat released per kg of fuel.\n"
+                    "- **IMEP**: indicated mean effective pressure, net work per cycle divided by displacement.\n"
+                    "- **Enthalpy**: h = u + Pv, the energy a flowing gas carries.\n"
+                    "- **Control volume**: a fixed region of space that mass can cross.\n"
+                    "- **Pumping loss**: work spent moving gas in and out of the cylinder.")
+
+# ------------------------------------------------------------------ tab 4: missions
+ctx = dict(power=o["power"], torque=o["torque"], eta=o["eta"] * 100, rpm=rpm, thr=thr, adv=adv, afr=afr, cr=cr,
+           vang=vang, nfire=n_fire, peakP=peakP, spread=spread)
+MISSIONS = [
+    dict(name="Power play", level="Easy", goal="At least 70 kW at 5000 rpm or below.",
+         test=lambda c: c["power"] >= 70 and c["rpm"] <= 5000,
+         now=lambda c: f"{c['power']:.1f} kW at {c['rpm']} rpm",
+         hint="Power is torque times speed, so raise the rpm."),
+    dict(name="Idle", level="Easy", goal="At 1000 rpm or below, throttle 20 % or less, all 4 firing, efficiency at least 14 %.",
+         test=lambda c: c["rpm"] <= 1000 and c["thr"] <= 20 and c["nfire"] == 4 and c["eta"] >= 14,
+         now=lambda c: f"{c['rpm']} rpm, {c['thr']} % throttle, {c['eta']:.1f} % efficient",
+         hint="Close the throttle and lower the speed. Low manifold pressure makes the pumping loop bigger."),
+    dict(name="Smooth runner", level="Easy", goal="Make the gap between the longest and shortest firing interval 100° or less.",
+         test=lambda c: c["spread"] <= 100,
+         now=lambda c: f"V{c['vang']}°, spread {c['spread']:.0f}°",
+         hint="Check the firing intervals on the Simulator tab. A narrow V angle spaces the power strokes more evenly."),
+    dict(name="Efficiency", level="Medium", goal="At least 35 % with all 4 firing and at least 15 kW.",
+         test=lambda c: c["power"] >= 15 and c["eta"] >= 35 and c["nfire"] == 4,
+         now=lambda c: f"{c['eta']:.1f} %, {c['power']:.1f} kW",
+         hint="Raise the compression ratio. The ideal Otto efficiency depends on it."),
+    dict(name="Cruise control", level="Medium", goal="Throttle 40 % or less, at least 2000 rpm, efficiency 28 % or more and at least 10 kW.",
+         test=lambda c: c["thr"] <= 40 and c["rpm"] >= 2000 and c["eta"] >= 28 and c["power"] >= 10,
+         now=lambda c: f"{c['thr']} % throttle, {c['rpm']} rpm, {c['eta']:.1f} %, {c['power']:.1f} kW",
+         hint="Part throttle costs pumping work. Offset it with a higher compression ratio and well-timed spark."),
+    dict(name="Lean machine", level="Medium", goal="Air-fuel ratio 17 or leaner with efficiency at least 35 % and all 4 firing.",
+         test=lambda c: c["afr"] >= 17 and c["eta"] >= 35 and c["nfire"] == 4,
+         now=lambda c: f"AFR {c['afr']:.1f}, {c['eta']:.1f} %",
+         hint="Lean mixtures keep their efficiency but lose power. Pair the lean mixture with a high compression ratio."),
+    dict(name="Torque wrench", level="Medium", goal="At least 185 N·m with all 4 firing.",
+         test=lambda c: c["torque"] >= 185 and c["nfire"] == 4,
+         now=lambda c: f"{c['torque']:.0f} N·m",
+         hint="Torque follows IMEP, which peaks at mid speed. Try about 2000 rpm and a high compression ratio."),
+    dict(name="Cylinder cut-out", level="Hard", goal="Exactly 3 firing, at least 40 kW at 33 % or better.",
+         test=lambda c: c["nfire"] == 3 and c["power"] >= 40 and c["eta"] >= 33,
+         now=lambda c: f"{c['nfire']} firing, {c['power']:.1f} kW, {c['eta']:.1f} %",
+         hint="With one cylinder off you need more speed to make up the power, but not so much that efficiency falls."),
+    dict(name="Knock watch", level="Hard", goal="Peak pressure 7000 kPa or less while efficiency stays at 35 % or more, all 4 firing.",
+         test=lambda c: c["peakP"] <= 7000 and c["eta"] >= 35 and c["nfire"] == 4,
+         now=lambda c: f"peak {c['peakP']:.0f} kPa, {c['eta']:.1f} %",
+         hint="A high compression ratio raises efficiency and peak pressure together. Retarding the spark lowers the peak."),
+    dict(name="Pressure budget", level="Hard", goal="Peak pressure 5000 kPa or less while making at least 60 kW.",
+         test=lambda c: c["peakP"] <= 5000 and c["power"] >= 60,
+         now=lambda c: f"peak {c['peakP']:.0f} kPa, {c['power']:.1f} kW",
+         hint="Get your power from speed, not from squeezing the gas harder."),
+    dict(name="Redline", level="Hard", goal="At least 88 kW at 5500 rpm or more.",
+         test=lambda c: c["power"] >= 88 and c["rpm"] >= 5500,
+         now=lambda c: f"{c['power']:.1f} kW at {c['rpm']} rpm",
+         hint="Every lever helps here: top speed, full throttle, high compression ratio and the best spark timing."),
+    dict(name="Limp home", level="Hard", goal="Exactly 2 cylinders firing and at least 35 kW.",
+         test=lambda c: c["nfire"] == 2 and c["power"] >= 35,
+         now=lambda c: f"{c['nfire']} firing, {c['power']:.1f} kW",
+         hint="Half the engine needs near-maximum speed and compression."),
+]
+stock = design == studio.STOCK
+results = [stock and m["test"](ctx) for m in MISSIONS]
+with tab_mis:
+    if not stock:
+        st.info("Missions use the stock engine. Reset the design studio (reload the page) to score them.")
+    st.markdown('<p class="sec">06 · Lab missions</p>', unsafe_allow_html=True)
+    st.progress(sum(results) / len(MISSIONS), text=f"{sum(results)} of {len(MISSIONS)} complete")
+    if all(results):
+        st.success("Every mission is complete. You have tuned this engine across the whole design space.")
+    for lvl in ("Easy", "Medium", "Hard"):
+        idxs_l = [i for i, m in enumerate(MISSIONS) if m["level"] == lvl]
+        st.markdown(f'<p class="sec">{lvl} · {sum(results[i] for i in idxs_l)} of {len(idxs_l)} done</p>', unsafe_allow_html=True)
+        cols = st.columns(2)
+        for k, i in enumerate(idxs_l):
+            m = MISSIONS[i]
+            with cols[k % 2].container(border=True):
+                st.markdown(f"{'✅' if results[i] else '🎯'} **{m['name']}**")
+                st.caption(m["goal"])
+                st.markdown(f"Now: {m['now'](ctx)}")
+                if not results[i]:
+                    st.caption(f"Hint: {m['hint']}")
+    st.caption("Missions are checked on the current slider settings, so they update as you change them.")
